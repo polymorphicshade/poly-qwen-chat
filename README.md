@@ -1,0 +1,142 @@
+# poly-qwen-chat
+
+A chat **web UI** and **API** for [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) and similar models, on one NVIDIA GPU.
+
+- Chat history with rename, delete, stop and regenerate. A reply keeps being written if you close the page.
+- Images and videos: attach them, paste them or drop them on the page.
+- Adjustable thinking (off, low, high, extra high), with the model's thoughts shown on request.
+- Any GGUF or safetensors model that llama.cpp supports, from Hugging Face or from your own disk, set in one line.
+- Loads the model with the first message. A button and an API call unload it, so other apps can use the GPU.
+- An OpenAI-compatible API for other programs.
+
+The model runs in [llama.cpp](https://github.com/ggml-org/llama.cpp)'s `llama-server`, which the app starts and stops by itself.
+
+## Quick start
+
+You need Docker, an NVIDIA driver (570 or newer) and the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html).
+
+```bash
+cp .env.example .env            # optional: port, model, context size, ...
+docker compose up -d --build
+```
+
+Open `http://<host>:8000` and send a message. The first one downloads the default model (33 GB); the page shows the progress. To download and load it right away instead, set `POLY_CHAT_SERVE_ARGS=--preload`.
+
+Chats are in the `chats` volume and models in the `models` volume, so both survive updates.
+
+## Choosing a model
+
+Set `POLY_CHAT_MODEL` in `.env`, then run `docker compose up -d`:
+
+| Value | Meaning |
+|---|---|
+| `unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS` | A Hugging Face repo, and which quant of it (this is the default) |
+| `https://huggingface.co/owner/name/blob/main/model-Q4_K_M.gguf` | The page of a file. The page of a repo or a folder works too |
+| `my-model.gguf` | Your own file in `MODELS_DIR` (`./models` by default) |
+| `my-model` or `my-model:Q4_K_M` | Your own folder in `MODELS_DIR`, with GGUF or safetensors files |
+
+For a split model, any one of its parts will do. The vision part (`mmproj-*.gguf`) is found by itself if it is in the same repo or folder; without it, the model only reads text. Private and gated models need `HF_TOKEN`.
+
+**Safetensors models** are converted to GGUF on first use, because llama.cpp can't load them directly. The result (`POLY_CHAT_QUANTIZE`, `Q4_K_M` by default) is kept, so this happens once. It is slow and needs a lot of disk space: about 1.5 times the size of a 16-bit model, on top of the original. If a GGUF version exists, use that instead.
+
+### Which quant for which card
+
+| GPU | Suggested | What to expect |
+|---|---|---|
+| 24 GB (RTX 3090, 4090) | `UD-IQ4_XS` (default) | All of it fits on the GPU |
+| 16 GB (RTX 4070 Ti Super, 4080) with 32 GB of RAM | `UD-IQ4_XS` (default) | The experts stay in RAM and the GPU caches the busiest ones |
+| 16 GB with less RAM | `UD-IQ2_XXS` | Small enough for the GPU alone, but less precise |
+
+llama.cpp measures the free GPU memory each time it loads the model and arranges the model to match, so there is nothing to set per card. Another app that is using the GPU at that moment leaves less room and makes the model slower: unload that app first, or use `poly-ai-manager`, which does it for you.
+
+The app also turns on the model's built-in draft head (MTP), which speeds up writing, and 8-bit context memory. Qwen4's 11.5 GB lookup table is read from disk as needed, so keep the `models` volume on an SSD.
+
+### Why llama.cpp
+
+| Engine | On a single 16 or 24 GB card |
+|---|---|
+| **llama.cpp** | Runs on both, fully or partly on the GPU. Loads any GGUF file, and handles images and video. |
+| vLLM | Best with many users at once and several GPUs. The [RTX 3090 comparison](https://doug.sh/posts/qwen4-vllm-llamacpp-rtx-3090/) used two cards, and recommends llama.cpp for one. |
+| [Basalt](https://github.com/jesdga95/basalt) | Very fast, but only runs on NVIDIA's Blackwell chips (RTX 50 series). |
+| [Strata](https://github.com/Niko1221/Strata) | Often faster than llama.cpp when the model doesn't fit on the card, but only for the model families it supports. |
+
+Published speeds for this model with llama.cpp, not measured with this app:
+
+- **RTX 3090:** [about 155 (prose) to 208 (code) tokens per second](https://github.com/feveromo/qwen4-3090) with tuned settings and the draft head, and [110 without it](https://github.com/lifeidle/qwen4-35b-a3b-benchmarks).
+- **16 GB card:** [127 tokens per second](https://unsloth.ai/docs/models/qwen4) with the expert cache and 70 without. The source doesn't name the card.
+
+## Settings
+
+All of them go in `.env`.
+
+| Variable | Default | |
+|---|---|---|
+| `PORT` | `8000` | Port of the web UI and API |
+| `POLY_CHAT_MODEL` | `unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS` | See above |
+| `MODELS_DIR` | `./models` | Folder with your own models. Only read, never written to |
+| `POLY_CHAT_CONTEXT` | `65536` | How much a chat can hold, in tokens. More leaves less GPU memory for the model |
+| `POLY_CHAT_QUANTIZE` | `Q4_K_M` | What safetensors models are converted to |
+| `POLY_CHAT_ENGINE_ARGS` | | More [`llama-server` flags](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md). They replace the app's own choice of the same flag |
+| `POLY_CHAT_SERVE_ARGS` | | `--preload` loads the model at startup |
+| `HF_TOKEN` | | Hugging Face token |
+
+If the model runs out of GPU memory, for example on a large image, keep more of it free with `POLY_CHAT_ENGINE_ARGS=--fit-target 2048` (in MiB; the default is 1024).
+
+## HTTPS
+
+```bash
+cp .env.https.example .env      # put this machine's address in TLS_SAN
+docker compose -f docker-compose.https.yml up -d --build
+```
+
+Open `https://<host>:8443`. The certificate is self-signed, so the browser warns once. To use your own, put `fullchain.pem` and `privkey.pem` in `./certs`.
+
+There is no login: anyone who can reach the port can read the chats.
+
+## API
+
+Interactive documentation is at `/docs`.
+
+| | |
+|---|---|
+| `POST /v1/chat/completions` | OpenAI-compatible, for other programs. Nothing is saved |
+| `GET /api/chats`, `POST /api/chats` | List the chats, start one |
+| `GET`, `PATCH`, `DELETE /api/chats/{id}` | Read, rename or delete a chat |
+| `POST /api/chats/{id}/messages` | Send a message and get the reply, streamed or (`"stream": false`) in one piece |
+| `POST /api/chats/{id}/regenerate`, `/stop` | Replace the last reply, or cut it short |
+| `GET /api/chats/{id}/stream` | Follow a reply that is being written |
+| `POST /api/files` | Upload an image or video to attach to a message |
+| `GET /api/health` | What the model is doing: download progress, loaded or not, in use or not |
+| `POST /api/load` | Load the model now |
+| `POST /api/unload` | Free the GPU memory. Answers 409 while a reply is being written; `?wait=true` waits for it instead |
+
+```bash
+curl http://localhost:8000/v1/chat/completions -H "Content-Type: application/json" \
+  -d '{"messages": [{"role": "user", "content": "Why is the sky blue?"}], "reasoning_effort": "low"}'
+
+curl -X POST http://localhost:8000/api/unload
+```
+
+## Without Docker
+
+Needs [uv](https://docs.astral.sh/uv/) and a [llama.cpp build](https://github.com/ggml-org/llama.cpp/releases) with CUDA, b13435 or newer.
+
+```bash
+uv sync
+export POLY_CHAT_LLAMA_DIR=/path/to/llama.cpp   # the folder with llama-server, if it isn't on the PATH
+./START.sh                                      # START.bat on Windows; --host 0.0.0.0 for other machines
+```
+
+The app doesn't read `.env` here: set the variables in the shell. The folder for your own models is `POLY_CHAT_MODELS_DIR` (`./models`), and everything else goes to `./data`. Videos and WebP images need `ffmpeg` on the PATH. Converting safetensors also needs `llama-quantize` and llama.cpp's `convert_hf_to_gguf.py` in the llama.cpp folder, and a Python with its requirements in `POLY_CHAT_PYTHON`.
+
+`uv run poly-chat download` fetches the model without loading it.
+
+Without `llama-server`, the app uses a **mock engine** with canned answers, to try the UI and API on a machine without a GPU. `POLY_CHAT_ENGINE=mock` forces it.
+
+## Development
+
+```bash
+uv run pytest       # no GPU, model or network needed
+```
+
+The llama.cpp version is pinned in the `Dockerfile` (`LLAMA_IMAGE`). It must be b13435 or newer, for `--moe-cache-fit`.

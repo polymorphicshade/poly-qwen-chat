@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+/data/
+*.egg-info/
+.env
+# Your own model files (MODELS_DIR)
+/models/
+# TLS certificates (generated on first boot of the HTTPS stack)
+certs/

@@ -1,0 +1,37 @@
+# poly-qwen-chat on an NVIDIA GPU, over plain HTTP.
+#
+#   cp .env.example .env      # optional: port, model, context size, ...
+#   docker compose up -d --build
+#   http://<host>:8000
+#
+# For HTTPS, use docker-compose.https.yml instead.
+
+services:
+  app:
+    build: .
+    image: poly-qwen-chat:latest
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8000}:8000"
+    environment:
+      POLY_CHAT_MODEL: ${POLY_CHAT_MODEL:-unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS}
+      POLY_CHAT_CONTEXT: ${POLY_CHAT_CONTEXT:-65536}
+      POLY_CHAT_QUANTIZE: ${POLY_CHAT_QUANTIZE:-Q4_K_M}
+      POLY_CHAT_ENGINE_ARGS: ${POLY_CHAT_ENGINE_ARGS:-}
+      POLY_CHAT_SERVE_ARGS: ${POLY_CHAT_SERVE_ARGS:-}
+      HF_TOKEN: ${HF_TOKEN:-}
+    volumes:
+      - models:/data/cache
+      - chats:/data/chats
+      - ${MODELS_DIR:-./models}:/models:ro
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+volumes:
+  models:      # downloaded and converted models (~33 GB for the default one)
+  chats:       # chat history and attachments

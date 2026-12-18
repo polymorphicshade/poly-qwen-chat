@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+  <title>Qwen Chat</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><path d='M15 15h70a8 8 0 0 1 8 8v42a8 8 0 0 1-8 8H48L26 92V73H15a8 8 0 0 1-8-8V23a8 8 0 0 1 8-8z' fill='%235b4bdb'/></svg>">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <button type="button" id="menu" class="btn" aria-label="Chats" aria-expanded="false" aria-controls="sidebar">☰</button>
+    <div class="brand">Qwen <span>Chat</span></div>
+    <div id="status" class="status" role="status">connecting…</div>
+    <a class="docs-link" href="/docs" target="_blank" rel="noopener">API docs</a>
+    <button type="button" id="unload" class="btn" title="Free the GPU memory for other apps. The model loads again with the next message.">Unload model</button>
+  </header>
+
+  <div class="layout">
+    <nav id="sidebar" class="sidebar" aria-label="Chats">
+      <button type="button" id="new-chat" class="btn">+ New chat</button>
+      <ul id="chats"></ul>
+    </nav>
+    <div id="backdrop" hidden></div>
+
+    <main id="main">
+      <div id="scroller" class="scroller">
+        <div id="messages" class="messages"></div>
+      </div>
+      <form id="composer" class="composer" autocomplete="off">
+        <div id="notice" class="notice" role="alert" hidden></div>
+        <div id="attachments" class="attachments" hidden></div>
+        <textarea id="text" rows="1" placeholder="Send a message" aria-label="Message"></textarea>
+        <div class="composer-row">
+          <button type="button" id="attach" class="btn" title="Attach images or videos. You can also paste them or drop them here.">Attach</button>
+          <input type="file" id="file" multiple hidden accept="image/jpeg,image/png,image/gif,image/webp,image/bmp,video/mp4,video/webm,video/quicktime,.mkv">
+          <label class="effort">Thinking
+            <select id="effort" title="How much the model thinks before it answers">
+              <option value="off">Off</option>
+              <option value="low">Low</option>
+              <option value="high" selected>High</option>
+              <option value="xhigh">Extra high</option>
+            </select>
+          </label>
+          <button type="submit" id="send" class="primary">Send</button>
+          <button type="button" id="stop" class="primary" hidden>Stop</button>
+        </div>
+      </form>
+    </main>
+  </div>
+
+  <script src="/static/markdown.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>
