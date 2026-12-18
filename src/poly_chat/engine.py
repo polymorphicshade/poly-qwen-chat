@@ -110,6 +110,11 @@ class Engine:
     def loaded(self) -> Optional[str]:
         return self.files.name if self.running and self.files else None
 
+    @property
+    def context(self) -> int:
+        """How many tokens a chat can hold."""
+        return (self.props.get("default_generation_settings") or {}).get("n_ctx") or self.settings.context
+
     def status_text(self) -> str:
         if self.state == "loading":
             return "Loading the model…"
@@ -125,7 +130,7 @@ class Engine:
         return {"engine": "mock" if self.settings.mock else "llama.cpp", "model": describe(self.settings),
                 "state": self.state, "status": self.status_text(), "loaded": self.loaded, "busy": self.active > 0,
                 "error": self.error or None,
-                "context": (self.props.get("default_generation_settings") or {}).get("n_ctx") or self.settings.context,
+                "context": self.context,
                 "images": modalities.get("vision"), "video": modalities.get("video")}
 
     def _report(self, step: str, done: int = 0, total: int = 0) -> None:
@@ -304,6 +309,16 @@ class Engine:
                     raise EngineError(error_message(data.encode()))
                 yield chunk
             raise httpx.ReadError("the reply was cut off")
+
+    async def count_tokens(self, body: dict[str, Any]) -> Optional[int]:
+        """How many tokens a chat completions request has, or None if the server can't say."""
+        if self._client is None:
+            return None
+        try:
+            response = await self._client.post("/v1/chat/completions/input_tokens", json=body)
+            return int(response.json()["input_tokens"])
+        except (httpx.HTTPError, ValueError, KeyError, TypeError):
+            return None
 
 
 def error_message(body: bytes) -> str:

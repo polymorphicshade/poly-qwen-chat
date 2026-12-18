@@ -4,21 +4,28 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import tempfile
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path, PurePath
 from typing import Any, AsyncIterator, Literal, Optional
+from urllib.parse import quote
 
+import httpx
 from fastapi import Body, FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.background import BackgroundTask
 
-from . import __version__
+from . import __version__, export
 from .config import Settings
+from .documents import DocumentError, read_document
 from .engine import Busy, Engine, EngineError, read_vram
-from .replies import Replies, Reply
+from .replies import Options, Replies, Reply
 from .store import UNTITLED, Store, title_from
+from .tools import ToolError, Tools, clean_search_url, search
 
 WEB_DIR = Path(__file__).parent / "web"
 # What can be attached: extension -> (kind, media type)
@@ -34,20 +41,47 @@ Effort = Literal["off", "low", "high", "xhigh"]
 
 class NewChat(BaseModel):
     title: str = Field("", max_length=200, description="Empty: taken from the first message")
+    preset_id: int | None = Field(None, description="The preset with its instructions. Left out: the default preset. null: none")
 
 
-class Rename(BaseModel):
-    title: str = Field(min_length=1, max_length=200)
+class ChatChanges(BaseModel):
+    """Only the fields that are given change."""
+
+    title: str | None = Field(None, min_length=1, max_length=200)
+    preset_id: int | None = Field(None, description="null: no instructions")
+
+
+class Version(BaseModel):
+    message_id: int = Field(description="One of the message's `versions`")
+
+
+class Preset(BaseModel):
+    name: str = Field(min_length=1, max_length=60)
+    text: str = Field(min_length=1, max_length=20000, description="Instructions for the model, e.g. \"Answer in French\"")
+    default: bool = Field(False, description="Use it for new chats")
+
+
+class SettingsChanges(BaseModel):
+    """Only the fields that are given change."""
+
+    searxng_url: str | None = Field(None, max_length=500, description="Where SearXNG is, for web search. Empty: off. null: what is set in .env")
+
+
+class SearchTest(BaseModel):
+    searxng_url: str = Field("", max_length=500, description="Empty: the one in use")
 
 
 class Again(BaseModel):
     effort: Effort = Field("high", description="How much the model thinks before it answers")
+    tools: bool = Field(True, description="Let the model search the web, read web pages and calculate")
+    utc_offset: int | None = Field(None, ge=-14 * 60, le=14 * 60, description="Your clock's offset from UTC in minutes, so that the model knows today's date")
     stream: bool = Field(True, description="Send the reply as it is written, as server-sent events. Off: the finished reply, as JSON")
 
 
 class NewMessage(Again):
     text: str = ""
     attachments: list[str] = Field([], max_length=20, description="Ids of files uploaded with POST /api/files")
+    edit_of: int | None = Field(None, description="An earlier message of yours that this one replaces. The old version is kept, with everything after it")
 
 
 class ChatCompletion(BaseModel):
@@ -76,6 +110,18 @@ class Held(StreamingResponse):
             await super().__call__(scope, receive, send)
         finally:
             await self.cleanup()
+
+
+def _remove_upload(path: Path) -> None:
+    """The file, and any pages of it that were saved as pictures."""
+    for part in path.parent.glob(f"{path.stem}*"):
+        part.unlink(missing_ok=True)
+
+
+def _without_password(url: str) -> str:
+    """For showing: whoever can open the page can't read the password from it."""
+    parsed = httpx.URL(url)
+    return str(parsed.copy_with(username=parsed.username, password="***")).replace(":%2A%2A%2A@", ":***@") if parsed.password else url
 
 
 def _event_stream(reply: Reply) -> StreamingResponse:
@@ -109,7 +155,8 @@ def create_app(settings: Optional[Settings] = None, engine: Optional[Engine] = N
     async def lifespan(_: FastAPI):
         nonlocal store, replies
         store = Store(settings.data_dir)
-        replies = Replies(store, engine)
+        # A result takes at most about a sixth of the context.
+        replies = Replies(store, engine, Tools(search_url, min(20000, settings.context // 2)))
         preloading = asyncio.create_task(preload_model()) if preload else None
         yield
         if preloading:
@@ -124,6 +171,10 @@ def create_app(settings: Optional[Settings] = None, engine: Optional[Engine] = N
                               "`/v1/chat/completions` is OpenAI-compatible and keeps nothing.")
     app.state.engine = engine
 
+    def search_url() -> str:
+        saved = store.setting("searxng_url")
+        return settings.searxng_url if saved is None else saved
+
     def find(chat_id: str) -> dict[str, Any]:
         chat = store.chat(chat_id)
         if not chat:
@@ -135,6 +186,12 @@ def create_app(settings: Optional[Settings] = None, engine: Optional[Engine] = N
         if chat_id in replies.running:
             raise HTTPException(409, "This chat is still getting a reply")
         return chat
+
+    def find_preset(preset_id: int) -> dict[str, Any]:
+        preset = store.preset(preset_id)
+        if not preset:
+            raise HTTPException(404, f"No preset {preset_id}")
+        return preset
 
     # ------------------------------------------------------------------ the model
 
@@ -162,15 +219,24 @@ def create_app(settings: Optional[Settings] = None, engine: Optional[Engine] = N
 
     # ------------------------------------------------------------------ chats
 
-    @app.get("/api/chats", tags=["chats"], summary="All chats, most recent first")
-    async def list_chats():
-        return {"chats": [c | {"running": c["id"] in replies.running} for c in store.chats()]}
+    @app.get("/api/chats", tags=["chats"], summary="All chats, most recent first, or those that match a search",
+             description="A chat found by one of its messages has a `match` with the message's id and an extract.")
+    async def list_chats(q: str = Query("", max_length=200, description="Words to look for in titles and messages")):
+        found = await asyncio.to_thread(store.search, q)
+        return {"chats": [c | {"running": c["id"] in replies.running} for c in found]}
 
     @app.post("/api/chats", tags=["chats"], summary="Start a chat")
     async def create_chat(body: NewChat = Body(default_factory=NewChat)):
-        return store.create_chat(body.title)
+        if "preset_id" not in body.model_fields_set:
+            body.preset_id = next((p["id"] for p in store.presets() if p["default"]), None)
+        elif body.preset_id is not None:
+            find_preset(body.preset_id)
+        return store.create_chat(body.title, body.preset_id)
 
-    @app.get("/api/chats/{chat_id}", tags=["chats"], summary="A chat with its messages")
+    @app.get("/api/chats/{chat_id}", tags=["chats"], summary="A chat with its messages",
+             description="`versions` lists the ids of all versions of a message, if you edited it or asked for another reply. `steps` are "
+                         "the tools a reply used on the way, with what was written before each. A `summary` means that the model "
+                         "gets that text instead of the messages before this one.")
     async def get_chat(chat_id: str):
         chat, messages = find(chat_id), store.messages(chat_id)
         reply = replies.running.get(chat_id)
@@ -178,10 +244,15 @@ def create_app(settings: Optional[Settings] = None, engine: Optional[Engine] = N
             messages = [reply.message if m["id"] == reply.message["id"] else m for m in messages]
         return chat | {"running": reply is not None, "messages": messages}
 
-    @app.patch("/api/chats/{chat_id}", tags=["chats"], summary="Rename a chat")
-    async def rename_chat(chat_id: str, body: Rename):
+    @app.patch("/api/chats/{chat_id}", tags=["chats"], summary="Rename a chat, or change its preset")
+    async def change_chat(chat_id: str, body: ChatChanges):
         find(chat_id)
-        store.rename_chat(chat_id, body.title.strip() or UNTITLED)
+        if body.title is not None:
+            store.rename_chat(chat_id, body.title.strip() or UNTITLED)
+        if "preset_id" in body.model_fields_set:
+            if body.preset_id is not None:
+                find_preset(body.preset_id)
+            store.set_chat_preset(chat_id, body.preset_id)
         return store.chat(chat_id)
 
     @app.delete("/api/chats/{chat_id}", tags=["chats"], summary="Delete a chat and its attachments")
@@ -191,18 +262,52 @@ def create_app(settings: Optional[Settings] = None, engine: Optional[Engine] = N
         store.delete_chat(chat_id)
         return {"deleted": chat_id}
 
+    @app.post("/api/chats/{chat_id}/version", tags=["chats"], summary="Go to another version of a message",
+              description="Also brings back the messages that came after that version.")
+    async def show_version(chat_id: str, body: Version):
+        find_idle(chat_id)
+        if not store.message(chat_id, body.message_id):
+            raise HTTPException(404, f"No message {body.message_id} in this chat")
+        store.show_version(chat_id, body.message_id)
+        return await get_chat(chat_id)
+
+    @app.get("/api/chats/{chat_id}/export", tags=["chats"], summary="Download a chat", response_class=Response,
+             description="Markdown has the conversation, JSON has everything: thoughts, tool results and other versions of messages.")
+    async def export_chat(chat_id: str, format: Literal["markdown", "json"] = "markdown"):
+        chat = find(chat_id)
+        if format == "json":
+            text, kind, extension = json.dumps(export.as_json(store, chat), ensure_ascii=False, indent=1), "application/json", "json"
+        else:
+            text, kind, extension = export.as_markdown(chat, store.messages(chat_id)), "text/markdown; charset=utf-8", "md"
+        name = quote(export.file_name(chat, extension))
+        return Response(text, media_type=kind, headers={"Content-Disposition": f"attachment; filename*=UTF-8''{name}"})
+
+    @app.get("/api/export", tags=["chats"], summary="Download all chats", response_class=FileResponse,
+             description="A zip with each chat as Markdown, and all of them in `chats.json`. Attachments are not included.")
+    async def export_all():
+        handle, path = tempfile.mkstemp(suffix=".zip")
+        os.close(handle)
+        remove = BackgroundTask(Path(path).unlink, missing_ok=True)
+        try:
+            await asyncio.to_thread(export.write_archive, store, Path(path))
+        except BaseException:
+            await remove()
+            raise
+        return FileResponse(path, media_type="application/zip", filename="chats.zip", background=remove)
+
     # ------------------------------------------------------------------ replies
 
     async def respond(chat_id: str, body: Again) -> Any:
-        reply = replies.start(chat_id, body.effort)
+        reply = replies.start(chat_id, Options(body.effort, body.tools, body.utc_offset))
         if body.stream:
             return _event_stream(reply)
         await reply.finished.wait()
         return reply.message
 
     @app.post("/api/chats/{chat_id}/messages", tags=["replies"], summary="Send a message and get the reply",
-              description="The events are `start` (the reply so far), `status` (while the model loads), `reasoning`, `content` and "
-                          "`done` (the finished reply). The reply is finished and saved even if you stop listening.")
+              description="The events are `start` (the reply so far), `status` (while the model loads, for example), `reasoning` and "
+                          "`content` (more text), `step` (what was written so far led to using tools; the text starts over), `tool` (a "
+                          "tool call with its result) and `done` (the finished reply). The reply is finished and saved even if you stop listening.")
     async def send_message(chat_id: str, body: NewMessage):
         chat = find_idle(chat_id)
         attachments = [store.file(file_id) for file_id in body.attachments]
@@ -210,19 +315,28 @@ def create_app(settings: Optional[Settings] = None, engine: Optional[Engine] = N
             raise HTTPException(400, f"No file {body.attachments[attachments.index(None)]}")
         if not body.text.strip() and not attachments:
             raise HTTPException(400, "The message is empty")
-        store.add_message(chat_id, "user", body.text, attachments)
+        edited = None
+        if body.edit_of is not None:
+            edited = store.message(chat_id, body.edit_of)
+            if not edited or edited["role"] != "user":
+                raise HTTPException(400, f"No message {body.edit_of} of yours in this chat")
+            store.rewind(chat_id, edited)
+        # What came before is the same, and so is its summary.
+        store.add_message(chat_id, "user", body.text, attachments, summary=edited["summary"] if edited else "")
         if chat["title"] == UNTITLED:
             store.rename_chat(chat_id, title_from(body.text, attachments))
         return await respond(chat_id, body)
 
-    @app.post("/api/chats/{chat_id}/regenerate", tags=["replies"], summary="Replace the last reply with a new one")
+    @app.post("/api/chats/{chat_id}/regenerate", tags=["replies"], summary="Write the last reply again",
+              description="The old reply is kept as another version, unless it was empty.")
     async def regenerate(chat_id: str, body: Again = Body(default_factory=Again)):
         find_idle(chat_id)
         messages = store.messages(chat_id)
         if not messages:
             raise HTTPException(400, "This chat has no messages")
-        if messages[-1]["role"] == "assistant":
-            store.delete_message(messages[-1]["id"])
+        last = messages[-1]
+        if last["role"] == "assistant":
+            store.rewind(chat_id, last, forget=not last["content"])
         return await respond(chat_id, body)
 
     @app.get("/api/chats/{chat_id}/stream", tags=["replies"], summary="Follow the reply that is being written",
@@ -239,16 +353,17 @@ def create_app(settings: Optional[Settings] = None, engine: Optional[Engine] = N
 
     # ------------------------------------------------------------------ attachments
 
-    @app.post("/api/files", tags=["attachments"], summary="Upload an image or a video to attach to a message")
-    async def upload(file: UploadFile = File(description="JPEG, PNG, GIF, WebP, BMP, MP4, WebM, MOV or MKV")):
+    @app.post("/api/files", tags=["attachments"], summary="Upload a file to attach to a message",
+              description="PDFs and text files are turned into text. Scanned pages go to the model as pictures.")
+    async def upload(file: UploadFile = File(description="An image (JPEG, PNG, GIF, WebP, BMP), a video (MP4, WebM, MOV, MKV), a PDF or "
+                                                         "any text file (code, CSV, Markdown, ...)")):
         name = PurePath((file.filename or "file").replace("\\", "/")).name[:200]
         ext = PurePath(name).suffix.lower()
         if ext not in MEDIA:
             ext = EXTENSIONS.get(file.content_type or "", "")
-        if not ext:
-            raise HTTPException(415, "Only images (JPEG, PNG, GIF, WebP, BMP) and videos (MP4, WebM, MOV, MKV) can be attached")
+        # Without an extension of its own: a text file is never served as anything but text.
         file_id = uuid.uuid4().hex + ext
-        path, size = store.files_dir / file_id, 0
+        path, size, document = store.files_dir / file_id, 0, None
         try:
             with open(path, "wb") as f:
                 while chunk := await file.read(4 * 1024 * 1024):
@@ -256,9 +371,17 @@ def create_app(settings: Optional[Settings] = None, engine: Optional[Engine] = N
                     await asyncio.to_thread(f.write, chunk)
             if not size:
                 raise HTTPException(400, "The file is empty")
+            if not ext:
+                # The rest of the context is for the reply and the question.
+                document = await asyncio.to_thread(read_document, path, name, engine.context * 7 // 10)
+        except DocumentError as e:
+            _remove_upload(path)
+            raise HTTPException(415, str(e)) from e
         except BaseException:
-            path.unlink(missing_ok=True)
+            _remove_upload(path)
             raise
+        if document:
+            return store.add_file(file_id, name, "document", document.media_type, size, document.parts, document.note)
         return store.add_file(file_id, name, *MEDIA[ext], size)
 
     @app.get("/api/files/{file_id}", tags=["attachments"], summary="An attachment", response_class=FileResponse)
@@ -268,6 +391,70 @@ def create_app(settings: Optional[Settings] = None, engine: Optional[Engine] = N
             raise HTTPException(404, f"No file {file_id}")
         return FileResponse(store.files_dir / file_id, media_type=file["type"], filename=file["name"], content_disposition_type="inline",
                             headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "private, max-age=31536000, immutable"})
+
+    # ------------------------------------------------------------------ presets and settings
+
+    def save_preset(body: Preset, preset_id: Optional[int] = None) -> dict[str, Any]:
+        if not body.name.strip() or not body.text.strip():
+            raise HTTPException(400, "A preset needs a name and instructions")
+        was_default = preset_id is not None and store.setting("default_preset") == str(preset_id)
+        preset_id = store.save_preset(body.name.strip(), body.text.strip(), preset_id)
+        if body.default or was_default:
+            store.set_setting("default_preset", str(preset_id) if body.default else None)
+        return store.preset(preset_id)
+
+    @app.get("/api/presets", tags=["settings"], summary="Saved instructions for the model")
+    async def list_presets():
+        return {"presets": store.presets()}
+
+    @app.post("/api/presets", tags=["settings"], summary="Add a preset")
+    async def add_preset(body: Preset):
+        return save_preset(body)
+
+    @app.put("/api/presets/{preset_id}", tags=["settings"], summary="Change a preset",
+             description="Chats that use it follow the new instructions from their next reply.")
+    async def change_preset(preset_id: int, body: Preset):
+        find_preset(preset_id)
+        return save_preset(body, preset_id)
+
+    @app.delete("/api/presets/{preset_id}", tags=["settings"], summary="Delete a preset",
+                description="Chats that use it go on without instructions.")
+    async def delete_preset(preset_id: int):
+        if find_preset(preset_id)["default"]:
+            store.set_setting("default_preset", None)
+        store.delete_preset(preset_id)
+        return {"deleted": preset_id}
+
+    @app.get("/api/settings", tags=["settings"], summary="What can be changed while the server runs")
+    async def get_settings():
+        saved = store.setting("searxng_url")
+        return {"searxng_url": _without_password(search_url()), "searxng_url_from_env": saved is None,
+                "searxng_url_in_env": _without_password(settings.searxng_url)}
+
+    @app.patch("/api/settings", tags=["settings"], summary="Change settings")
+    async def change_settings(body: SettingsChanges):
+        # The address as it was shown, with its password hidden, means no change.
+        if "searxng_url" in body.model_fields_set and (body.searxng_url is None or body.searxng_url != _without_password(search_url())):
+            try:
+                store.set_setting("searxng_url", None if body.searxng_url is None else clean_search_url(body.searxng_url))
+            except ValueError as e:
+                raise HTTPException(400, str(e)) from e
+        return await get_settings()
+
+    @app.post("/api/settings/test-search", tags=["settings"], summary="Try a web search")
+    async def test_search(body: SearchTest = Body(default_factory=SearchTest)):
+        try:
+            url = clean_search_url(body.searxng_url)
+            if not url or url == _without_password(search_url()):
+                url = search_url()
+            if not url:
+                raise ToolError("No SearXNG address is set")
+            found = await search(url, "weather")
+        except (ToolError, ValueError) as e:
+            raise HTTPException(400, str(e)) from e
+        if found.startswith("Nothing was found"):
+            raise HTTPException(400, f"SearXNG answered, but without results. {found}")
+        return {"ok": True}
 
     # ------------------------------------------------------------------ OpenAI-compatible
 

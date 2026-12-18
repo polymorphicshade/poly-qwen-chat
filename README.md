@@ -2,8 +2,13 @@
 
 A chat **web UI** and **API** for [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) and similar models, on one NVIDIA GPU.
 
-- Chat history with rename, delete, stop and regenerate. A reply keeps being written if you close the page.
-- Images and videos: attach them, paste them or drop them on the page.
+- Chat history with search and export. A reply keeps being written if you close the page.
+- Images, videos, PDFs, code and other text files: attach them, paste them or drop them on the page.
+- Tools: the model searches the web (through your own SearXNG), reads web pages and calculates when it needs to.
+- Edit a message or regenerate a reply and go on from there. The old versions stay.
+- Saved instructions, such as a role or a style of answer, for single chats or all new ones.
+- Formulas and colored code.
+- Long chats go on: when the context fills up, the model gets a summary of the oldest messages.
 - Adjustable thinking (off, low, high, extra high), with the model's thoughts shown on request.
 - Any GGUF or safetensors model that llama.cpp supports, from Hugging Face or from your own disk, set in one line.
 - Loads the model with the first message. A button and an API call unload it, so other apps can use the GPU.
@@ -39,6 +44,11 @@ For a split model, any one of its parts will do. The vision part (`mmproj-*.gguf
 
 **Safetensors models** are converted to GGUF on first use, because llama.cpp can't load them directly. The result (`POLY_CHAT_QUANTIZE`, `Q4_K_M` by default) is kept, so this happens once. It is slow and needs a lot of disk space: about 1.5 times the size of a 16-bit model, on top of the original. If a GGUF version exists, use that instead.
 
+### Uncensored Qwen4
+```ini
+POLY_CHAT_MODEL=bartowski/kitaniai_Qwen4-35B-A3B-Uncensored-GGUF:IQ4_XS
+```
+
 ### Which quant for which card
 
 | GPU | Suggested | What to expect |
@@ -65,6 +75,35 @@ Published speeds for this model with llama.cpp, not measured with this app:
 - **RTX 3090:** [about 155 (prose) to 208 (code) tokens per second](https://github.com/feveromo/qwen4-3090) with tuned settings and the draft head, and [110 without it](https://github.com/lifeidle/qwen4-35b-a3b-benchmarks).
 - **16 GB card:** [127 tokens per second](https://unsloth.ai/docs/models/qwen4) with the expert cache and 70 without. The source doesn't name the card.
 
+## Web search
+
+The model searches through a [SearXNG](https://docs.searxng.org/) server that you run. Set its address on the settings page of the web UI, or as `POLY_CHAT_SEARXNG_URL` in `.env`. The one on the settings page wins. From Docker, use the machine's address, not `localhost`.
+
+SearXNG only answers programs if its `settings.yml` allows JSON:
+
+```yaml
+search:
+  formats:
+    - html
+    - json
+```
+
+If you don't have one yet, this runs it on port 8080. Add the lines above to `./searxng/settings.yml` after the first start, then restart it:
+
+```bash
+docker run -d --name searxng --restart unless-stopped -p 8080:8080 -v ./searxng:/etc/searxng searxng/searxng
+```
+
+**Test** on the settings page tells you what is wrong if it doesn't work. Without SearXNG, the model can still read pages you give it the address of, and calculate. The **Tools** box under the message turns all of it off.
+
+The app only reads public web pages, never addresses on your own network. Still, a web page can contain text that tries to steer the model, so check what it says about pages you don't trust.
+
+## Documents and long chats
+
+PDFs and text files are turned into text when you upload them, and the whole text goes to the model. A document that takes more than 70% of the context is refused. Scanned pages go to the model as pictures, which needs the model's vision part.
+
+When a chat gets close to `POLY_CHAT_CONTEXT`, the model writes a summary of the oldest messages and continues with that instead. A line in the chat shows where, and you can read the summary. The chat itself keeps every message.
+
 ## Settings
 
 All of them go in `.env`.
@@ -78,6 +117,7 @@ All of them go in `.env`.
 | `POLY_CHAT_QUANTIZE` | `Q4_K_M` | What safetensors models are converted to |
 | `POLY_CHAT_ENGINE_ARGS` | | More [`llama-server` flags](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md). They replace the app's own choice of the same flag |
 | `POLY_CHAT_SERVE_ARGS` | | `--preload` loads the model at startup |
+| `POLY_CHAT_SEARXNG_URL` | | SearXNG server for web search. See above |
 | `HF_TOKEN` | | Hugging Face token |
 
 If the model runs out of GPU memory, for example on a large image, keep more of it free with `POLY_CHAT_ENGINE_ARGS=--fit-target 2048` (in MiB; the default is 1024).
@@ -91,7 +131,7 @@ docker compose -f docker-compose.https.yml up -d --build
 
 Open `https://<host>:8443`. The certificate is self-signed, so the browser warns once. To use your own, put `fullchain.pem` and `privkey.pem` in `./certs`.
 
-There is no login: anyone who can reach the port can read the chats.
+There is no login: anyone who can reach the port can read the chats and change the settings.
 
 ## API
 
@@ -100,12 +140,16 @@ Interactive documentation is at `/docs`.
 | | |
 |---|---|
 | `POST /v1/chat/completions` | OpenAI-compatible, for other programs. Nothing is saved |
-| `GET /api/chats`, `POST /api/chats` | List the chats, start one |
-| `GET`, `PATCH`, `DELETE /api/chats/{id}` | Read, rename or delete a chat |
-| `POST /api/chats/{id}/messages` | Send a message and get the reply, streamed or (`"stream": false`) in one piece |
-| `POST /api/chats/{id}/regenerate`, `/stop` | Replace the last reply, or cut it short |
+| `GET /api/chats`, `POST /api/chats` | List the chats or search them (`?q=`), start one |
+| `GET`, `PATCH`, `DELETE /api/chats/{id}` | Read a chat, rename it or change its instructions, delete it |
+| `POST /api/chats/{id}/messages` | Send a message and get the reply, streamed or (`"stream": false`) in one piece. `edit_of` replaces an earlier message |
+| `POST /api/chats/{id}/regenerate`, `/stop` | Write the last reply again, or cut it short |
+| `POST /api/chats/{id}/version` | Go to another version of a message |
+| `GET /api/chats/{id}/export`, `/api/export` | Download a chat as Markdown or JSON (`?format=json`), or all of them as a zip |
 | `GET /api/chats/{id}/stream` | Follow a reply that is being written |
-| `POST /api/files` | Upload an image or video to attach to a message |
+| `POST /api/files` | Upload an image, a video or a document to attach to a message |
+| `GET`, `POST /api/presets`, `PUT`, `DELETE /api/presets/{id}` | The saved instructions |
+| `GET`, `PATCH /api/settings`, `POST /api/settings/test-search` | The SearXNG address, and a test of it |
 | `GET /api/health` | What the model is doing: download progress, loaded or not, in use or not |
 | `POST /api/load` | Load the model now |
 | `POST /api/unload` | Free the GPU memory. Answers 409 while a reply is being written; `?wait=true` waits for it instead |
@@ -138,5 +182,7 @@ Without `llama-server`, the app uses a **mock engine** with canned answers, to t
 ```bash
 uv run pytest       # no GPU, model or network needed
 ```
+
+KaTeX and highlight.js are in `src/poly_chat/web/vendor`, so the page needs no internet access.
 
 The llama.cpp version is pinned in the `Dockerfile` (`LLAMA_IMAGE`). It must be b13435 or newer, for `--moe-cache-fit`.

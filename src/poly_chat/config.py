@@ -10,6 +10,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Mapping, Optional
 
+from .tools import clean_search_url
+
 DEFAULT_MODEL = "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS"
 
 
@@ -26,6 +28,7 @@ class Settings:
     llama_dir: Optional[Path] = None    # where llama-server is; None: on the PATH
     python: str = sys.executable        # runs llama.cpp's converter, which needs torch and transformers
     hf_token: str = ""
+    searxng_url: str = ""               # for web search; the one set on the settings page wins
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] = os.environ) -> "Settings":
@@ -41,6 +44,10 @@ class Settings:
             context = int(get("POLY_CHAT_CONTEXT", "65536"))
         except ValueError:
             raise ValueError("POLY_CHAT_CONTEXT must be a number of tokens, e.g. 65536") from None
+        try:
+            searxng = clean_search_url(get("POLY_CHAT_SEARXNG_URL"))
+        except ValueError as e:
+            raise ValueError(f"POLY_CHAT_SEARXNG_URL: {e}") from None
         return cls(
             model=get("POLY_CHAT_MODEL", DEFAULT_MODEL),
             context=context,
@@ -54,6 +61,7 @@ class Settings:
             llama_dir=Path(llama) if llama else None,
             python=get("POLY_CHAT_PYTHON", sys.executable),
             hf_token=get("HF_TOKEN"),
+            searxng_url=searxng,
         )
 
     def tool(self, name: str) -> Optional[str]:

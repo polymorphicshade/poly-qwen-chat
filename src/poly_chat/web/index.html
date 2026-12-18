@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
   <title>Qwen Chat</title>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><path d='M15 15h70a8 8 0 0 1 8 8v42a8 8 0 0 1-8 8H48L26 92V73H15a8 8 0 0 1-8-8V23a8 8 0 0 1 8-8z' fill='%235b4bdb'/></svg>">
+  <link rel="stylesheet" href="/static/vendor/katex.min.css">
   <link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
@@ -13,12 +14,14 @@
     <div class="brand">Qwen <span>Chat</span></div>
     <div id="status" class="status" role="status">connecting…</div>
     <a class="docs-link" href="/docs" target="_blank" rel="noopener">API docs</a>
+    <button type="button" id="open-settings" class="btn">Settings</button>
     <button type="button" id="unload" class="btn" title="Free the GPU memory for other apps. The model loads again with the next message.">Unload model</button>
   </header>
 
   <div class="layout">
     <nav id="sidebar" class="sidebar" aria-label="Chats">
       <button type="button" id="new-chat" class="btn">+ New chat</button>
+      <input type="search" id="search" placeholder="Search chats" aria-label="Search chats" autocomplete="off">
       <ul id="chats"></ul>
     </nav>
     <div id="backdrop" hidden></div>
@@ -32,9 +35,9 @@
         <div id="attachments" class="attachments" hidden></div>
         <textarea id="text" rows="1" placeholder="Send a message" aria-label="Message"></textarea>
         <div class="composer-row">
-          <button type="button" id="attach" class="btn" title="Attach images or videos. You can also paste them or drop them here.">Attach</button>
-          <input type="file" id="file" multiple hidden accept="image/jpeg,image/png,image/gif,image/webp,image/bmp,video/mp4,video/webm,video/quicktime,.mkv">
-          <label class="effort">Thinking
+          <button type="button" id="attach" class="btn" title="Attach images, videos, PDFs or text files. You can also paste them or drop them here.">Attach</button>
+          <input type="file" id="file" multiple hidden>
+          <label class="option">Thinking
             <select id="effort" title="How much the model thinks before it answers">
               <option value="off">Off</option>
               <option value="low">Low</option>
@@ -42,6 +45,10 @@
               <option value="xhigh">Extra high</option>
             </select>
           </label>
+          <label class="option">Instructions
+            <select id="preset" title="Standing instructions for this chat. Add your own in the settings."><option value="">None</option></select>
+          </label>
+          <label class="option" id="tools-label"><input type="checkbox" id="tools" checked> Tools</label>
           <button type="submit" id="send" class="primary">Send</button>
           <button type="button" id="stop" class="primary" hidden>Stop</button>
         </div>
@@ -49,6 +56,57 @@
     </main>
   </div>
 
+  <dialog id="settings" aria-labelledby="settings-title">
+    <div class="dialog-head">
+      <h1 id="settings-title">Settings</h1>
+      <button type="button" id="close-settings" class="btn">Close</button>
+    </div>
+
+    <section>
+      <h2>Web search</h2>
+      <p>The model searches the web through a <a href="https://docs.searxng.org/" target="_blank" rel="noopener">SearXNG</a> server of your own.
+        Its <code>settings.yml</code> must list <code>json</code> under <code>search</code>, <code>formats</code>.</p>
+      <form id="search-settings">
+        <label for="searxng">SearXNG address</label>
+        <div class="row">
+          <input type="text" id="searxng" inputmode="url" placeholder="http://192.168.1.20:8080" autocomplete="off" spellcheck="false">
+          <button type="button" id="test-search" class="btn">Test</button>
+          <button type="submit" class="primary">Save</button>
+        </div>
+        <div id="search-note" class="note" role="status"></div>
+        <button type="button" id="searxng-env" class="link" hidden>Use the address from .env</button>
+      </form>
+    </section>
+
+    <section>
+      <h2>Instructions</h2>
+      <p>Saved instructions to choose from under the message box, for example a role or a style of answer.</p>
+      <ul id="presets" class="presets"></ul>
+      <button type="button" id="add-preset" class="btn">+ Add</button>
+      <form id="preset-form" hidden>
+        <label for="preset-name">Name</label>
+        <input type="text" id="preset-name" maxlength="60" required autocomplete="off">
+        <label for="preset-text">Instructions</label>
+        <textarea id="preset-text" rows="6" maxlength="20000" required></textarea>
+        <label class="check"><input type="checkbox" id="preset-default"> Use for new chats</label>
+        <div class="row">
+          <button type="submit" class="primary">Save</button>
+          <button type="button" id="cancel-preset" class="btn">Cancel</button>
+          <button type="button" id="delete-preset" class="link danger">Delete</button>
+        </div>
+      </form>
+      <div id="preset-note" class="note err" role="alert"></div>
+    </section>
+
+    <section>
+      <h2>Export</h2>
+      <p>A zip with every chat as Markdown, and all of them as JSON. Attachments are not included.</p>
+      <a class="btn" href="/api/export" download>Download all chats</a>
+    </section>
+  </dialog>
+
+  <script src="/static/vendor/katex.min.js"></script>
+  <script src="/static/vendor/highlight.min.js"></script>
   <script src="/static/markdown.js"></script>
   <script src="/static/app.js"></script>
 </body>

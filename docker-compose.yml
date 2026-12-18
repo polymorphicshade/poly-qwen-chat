@@ -19,6 +19,7 @@ services:
       POLY_CHAT_QUANTIZE: ${POLY_CHAT_QUANTIZE:-Q4_K_M}
       POLY_CHAT_ENGINE_ARGS: ${POLY_CHAT_ENGINE_ARGS:-}
       POLY_CHAT_SERVE_ARGS: ${POLY_CHAT_SERVE_ARGS:-}
+      POLY_CHAT_SEARXNG_URL: ${POLY_CHAT_SEARXNG_URL:-}
       HF_TOKEN: ${HF_TOKEN:-}
     volumes:
       - models:/data/cache

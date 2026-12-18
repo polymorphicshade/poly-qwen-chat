@@ -77,7 +77,11 @@ def test_regenerate(client, chat):
     old = say(client, chat, "Hi")
     new = client.post(f"/api/chats/{chat}/regenerate", json={"stream": False, "effort": "off"}).json()
     assert new["id"] != old["id"] and new["reasoning"] == ""
-    assert [m["id"] for m in client.get(f"/api/chats/{chat}").json()["messages"]][1:] == [new["id"]]
+    last = client.get(f"/api/chats/{chat}").json()["messages"][1:]
+    assert [m["id"] for m in last] == [new["id"]] and last[0]["versions"] == [old["id"], new["id"]]
+    say(client, chat, "Go on")
+    got = client.post(f"/api/chats/{chat}/version", json={"message_id": old["id"]}).json()["messages"]
+    assert [m["id"] for m in got][1:] == [old["id"]] and got[1]["content"] == old["content"]
 
 
 def test_attachments(client, chat, settings):
@@ -95,7 +99,7 @@ def test_attachments(client, chat, settings):
 
 
 def test_bad_requests(client, chat):
-    assert client.post("/api/files", files={"file": ("a.svg", b"<svg/>", "image/svg+xml")}).status_code == 415
+    assert client.post("/api/files", files={"file": ("a.zip", b"PK\x03\x04\x00\x00", "application/zip")}).status_code == 415
     assert client.post("/api/files", files={"file": ("a.png", b"", "image/png")}).status_code == 400
     assert client.post(f"/api/chats/{chat}/messages", json={"text": "  "}).status_code == 400
     assert client.post(f"/api/chats/{chat}/messages", json={"attachments": ["../chats.db"]}).status_code == 400
@@ -222,7 +226,7 @@ def test_history_survives_a_restart(settings, monkeypatch):
 def test_the_page(client):
     page = client.get("/")
     assert "Qwen <span>Chat</span>" in page.text and "Poly" not in page.text
-    for path in ("app.js", "markdown.js", "styles.css"):
+    for path in ("app.js", "markdown.js", "styles.css", "vendor/katex.min.js", "vendor/katex.min.css", "vendor/highlight.min.js"):
         assert f"/static/{path}" in page.text and client.get(f"/static/{path}").status_code == 200
     assert client.get("/openapi.json").json()["info"]["title"] == "Qwen Chat"
 

@@ -11,6 +11,8 @@ const Markdown = (() => {
   const QUOTE = /^ {0,3}> ?(.*)$/;
   const TABLE_RULE = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
 
+  const MATH = /^\s*(\$\$|\\\[)/;
+
   function el(tag, ...children) {
     const node = document.createElement(tag);
     node.append(...children);
@@ -21,6 +23,10 @@ const Markdown = (() => {
 
   const INLINE = [
     [/`{2}(.+?)`{2}(?!`)|`([^`\n]+)`/, (m) => el("code", (m[1] ?? m[2]).replace(/^ (.+) $/, "$1"))],
+    [/\$\$([^$]+)\$\$|\\\[([^]+?)\\\]/, (m) => math(m[1] ?? m[2], true)],
+    [/\\\(([^]+?)\\\)/, (m) => math(m[1], false)],
+    // Not prices: nothing like "$5 and $10" or "$HOME/$USER".
+    [/(?<![\w$\\])\$(?=[^\s$])((?:\\.|[^\\$`\n])+)(?<!\s)\$(?![\w$])/, (m) => math(m[1], false)],
     [/!?\[((?:[^[\]]|\[[^\]]*\])*)\]\(\s*<?((?:[^\s()<>]|\([^\s()]*\))+)>?(?:\s+["'][^)]*["'])?\s*\)/, (m) => link(m[2], inline(m[1] || m[2]), m[0])],
     [/\*\*\*(?=\S)(.+?)(?<=\S)\*\*\*/, (m) => el("strong", el("em", ...inline(m[1])))],
     [/\*\*(?=\S)(.+?)(?<=\S)\*\*/, (m) => el("strong", ...inline(m[1]))],
@@ -29,7 +35,7 @@ const Markdown = (() => {
     [/(?<!\w)_(?=[^\s_])(.+?)(?<=[^\s_])_(?!\w)/, (m) => el("em", ...inline(m[1]))],
     [/~~(?=\S)(.+?)(?<=\S)~~/, (m) => el("del", ...inline(m[1]))],
     [/https?:\/\/[^\s<>"'`]*[^\s<>"'`.,;:!?)\]}*_]/, (m) => link(m[0], [m[0]], m[0])],
-    [/\\([\\`*_{}[\]()#+\-.!|~>])/, (m) => document.createTextNode(m[1])],
+    [/\\([\\`*_{}[\]()#+\-.!|~>$])/, (m) => document.createTextNode(m[1])],
     [/<br\s*\/?>/i, () => el("br")],
   ];
 
@@ -59,13 +65,42 @@ const Markdown = (() => {
   }
 
   function lines(text) {  // a single line break stays a line break, as chat models expect
-    return text.split("\n").flatMap((line, i) => i ? [el("br"), ...inline(line)] : inline(line));
+    return inline(text).flatMap((part) => typeof part !== "string" ? [part]
+      : part.split("\n").flatMap((line, i) => i ? [el("br"), line] : [line]));
+  }
+
+  // A reply is rendered again and again while it is written, so formulas and code that are done are kept.
+  const cache = new Map();
+  function cached(key, make) {
+    if (!cache.has(key)) {
+      if (cache.size > 500) cache.clear();
+      cache.set(key, make());
+    }
+    return cache.get(key);
+  }
+
+  function math(source, display) {
+    return cached(`${display ? "$$" : "$"}${source}`, () => {
+      const node = el("span");
+      if (display) node.className = "formula";
+      katex.render(source.trim(), node, { displayMode: display, throwOnError: false, strict: false });
+      return node;
+    }).cloneNode(true);
   }
 
   // ---------------------------------------------------------------- blocks
 
-  function codeBlock(code, language) {
-    const pre = el("pre", el("code", code));
+  /** Colors code. highlight.js escapes the code, so its HTML has only its own <span>s. */
+  function highlight(code, language, done) {
+    const node = el("code", code);
+    if (!hljs.getLanguage(language) || code.length > 100000) return node;
+    const color = () => hljs.highlight(code, { language, ignoreIllegals: true }).value;
+    node.innerHTML = done ? cached(`${language}\n${code}`, color) : color();
+    return node;
+  }
+
+  function codeBlock(code, language, done) {
+    const pre = el("pre", highlight(code, language, done));
     const copy = el("button", "Copy");
     copy.type = "button";
     copy.className = "link copy-code";
@@ -122,7 +157,20 @@ const Markdown = (() => {
   }
 
   function startsBlock(line) {
-    return FENCE.test(line) || HEADING.test(line) || QUOTE.test(line) || RULE.test(line);
+    return FENCE.test(line) || HEADING.test(line) || QUOTE.test(line) || RULE.test(line) || MATH.test(line);
+  }
+
+  /** The formula that starts on this line and has its own lines: [node, next line]. null: there is none. */
+  function formula(source, start) {
+    const opening = MATH.exec(source[start]), closing = opening[1] === "$$" ? "$$" : "\\]";
+    let text = source[start].slice(opening[0].length);
+    for (let i = start + 1; ; i++) {
+      const end = text.indexOf(closing);
+      if (end >= 0) return /^\s*[.,;:]?\s*$/.test(text.slice(end + 2)) && text.slice(0, end).trim() ? [math(text.slice(0, end), true), i] : null;
+      // Not finished yet: as it is, because its _ and * are not Markdown.
+      if (i >= source.length || !source[i].trim()) return [el("p", source.slice(start, i).join("\n")), i];
+      text += `\n${source[i]}`;
+    }
   }
 
   function blocks(source) {
@@ -135,7 +183,7 @@ const Markdown = (() => {
         const [, space, fence, language] = m, body = [];
         const end = new RegExp(`^\\s*${fence[0] === "`" ? "`" : "~"}{${fence.length},}\\s*$`);
         for (i++; i < source.length && !end.test(source[i]); i++) body.push(source[i].slice(Math.min(space.length, indent(source[i]))));
-        out.push(codeBlock(body.join("\n"), language));
+        out.push(codeBlock(body.join("\n"), language, i < source.length));
         i++;
       } else if ((m = HEADING.exec(line))) {
         out.push(el(`h${m[1].length}`, ...inline(m[2])));
@@ -143,6 +191,9 @@ const Markdown = (() => {
       } else if (RULE.test(line)) {
         out.push(el("hr"));
         i++;
+      } else if (MATH.test(line) && (m = formula(source, i))) {
+        out.push(m[0]);
+        i = m[1];
       } else if (QUOTE.test(line)) {
         const body = [];
         while (i < source.length && QUOTE.test(source[i])) body.push(QUOTE.exec(source[i++])[1]);
