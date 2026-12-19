@@ -1,4 +1,4 @@
-"""The web server: the chat API under /api, an OpenAI-compatible API under /v1, and the web UI."""
+"""The web server: the chat API under /api, OpenAI- and Anthropic-compatible APIs under /v1, and the web UI."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import json
 import os
 import tempfile
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from pathlib import Path, PurePath
 from typing import Any, AsyncIterator, Literal, Optional
 from urllib.parse import quote
@@ -19,13 +19,13 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.background import BackgroundTask
 
-from . import __version__, export
+from . import __version__, claude_api, export
 from .config import Settings
 from .documents import DocumentError, read_document
 from .engine import Busy, Engine, EngineError, read_vram
 from .replies import Options, Replies, Reply
 from .store import UNTITLED, Store, title_from
-from .tools import ToolError, Tools, clean_search_url, search
+from .tools import ToolError, Tools, clean_search_url, find as find_on_web, search
 
 WEB_DIR = Path(__file__).parent / "web"
 # What can be attached: extension -> (kind, media type)
@@ -37,6 +37,7 @@ MEDIA = {
 }
 EXTENSIONS = {media_type: ext for ext, (_, media_type) in reversed(MEDIA.items())}
 Effort = Literal["off", "low", "high", "xhigh"]
+FIRST_PING, PING = 5, 15  # seconds without anything to send
 
 
 class NewChat(BaseModel):
@@ -96,6 +97,23 @@ class ChatCompletion(BaseModel):
     top_p: float | None = None
     top_k: int | None = None
     presence_penalty: float | None = None
+
+
+class Message(BaseModel):
+    """Anthropic's Messages request. Fields that only concern Anthropic's servers are ignored."""
+
+    model_config = ConfigDict(extra="allow")
+    model: str = Field("", description="Any name: the configured model answers")
+    messages: list[dict[str, Any]]
+    system: str | list[dict[str, Any]] | None = None
+    tools: list[dict[str, Any]] | None = None
+    thinking: dict[str, Any] | None = Field(None, description="`{\"type\": \"adaptive\"}` to think, `{\"type\": \"disabled\"}` not to. Left out: only if there is an effort")
+    output_config: dict[str, Any] | None = Field(None, description="`effort`: low, medium, high, xhigh or max. `format`: a JSON schema for the answer")
+
+
+class NewClaudeMessage(Message):
+    max_tokens: int | None = Field(None, description="Longest reply, thinking included")
+    stream: bool = False
 
 
 class Held(StreamingResponse):
@@ -168,7 +186,7 @@ def create_app(settings: Optional[Settings] = None, engine: Optional[Engine] = N
 
     app = FastAPI(title="Qwen Chat", version=__version__, lifespan=lifespan,
                   description="Chat with Qwen4-35B-A3B and similar models. `/api/chats` keeps the history; "
-                              "`/v1/chat/completions` is OpenAI-compatible and keeps nothing.")
+                              "`/v1/chat/completions` (like OpenAI's API) and `/v1/messages` (like Anthropic's, for Claude Code) keep nothing.")
     app.state.engine = engine
 
     def search_url() -> str:
@@ -458,9 +476,12 @@ def create_app(settings: Optional[Settings] = None, engine: Optional[Engine] = N
 
     # ------------------------------------------------------------------ OpenAI-compatible
 
-    @app.get("/v1/models", tags=["openai"], summary="The configured model")
+    @app.get("/v1/models", tags=["openai"], summary="The configured model", description="In OpenAI's and Anthropic's format at once.")
     async def models():
-        return {"object": "list", "data": [{"id": engine.loaded or engine.status()["model"], "object": "model", "owned_by": "local"}]}
+        name = engine.loaded or engine.status()["model"]
+        return {"object": "list", "has_more": False, "first_id": name, "last_id": name, "data": [
+            {"id": name, "object": "model", "owned_by": "local", "type": "model", "display_name": name,
+             "created_at": "1970-01-01T00:00:00Z", "max_input_tokens": engine.context, "max_tokens": engine.context}]}
 
     @app.post("/v1/chat/completions", tags=["openai"], summary="OpenAI-compatible chat completions",
               description="For other programs. Loads the model if needed and passes the request on to llama.cpp, so its own fields "
@@ -486,6 +507,98 @@ def create_app(settings: Optional[Settings] = None, engine: Optional[Engine] = N
 
         return Held(response.aiter_raw(), status_code=response.status_code, media_type=response.headers.get("content-type"),
                     cleanup=cleanup)
+
+    # ------------------------------------------------------------------ Anthropic-compatible
+
+    async def ask(body: Message, count: bool = False) -> Response:
+        stream = not count and body.stream
+        search_tool = next((t for t in body.tools or [] if claude_api.is_search(t)), None)
+        if search_tool and not count and not search_url():
+            return JSONResponse(claude_api.error("Web search isn't set up. Enter the address of a SearXNG server on the settings page of "
+                                                 "Qwen Chat, or set POLY_CHAT_SEARXNG_URL.", 400), 400)
+
+        async def send(request: dict[str, Any]) -> AsyncIterator[dict[str, Any]]:
+            async with engine.request(request, "/v1/messages") as response:
+                if response.status_code != 200:
+                    raise claude_api.llama_error(await response.aread(), response.status_code)
+                async for event in claude_api.events(response, engine.loaded or ""):
+                    yield event
+
+        async def on_web(query: str, time_range: Any, allowed: list[str], blocked: list[str]) -> Any:
+            return await find_on_web(search_url(), query, time_range, allowed=allowed, blocked=blocked)
+
+        async def run() -> AsyncIterator[dict[str, Any]]:
+            """The events if the answer is streamed, or else all of it at once."""
+            await engine.ensure()
+            request = await asyncio.to_thread(claude_api.to_llama, body.model_dump(exclude_unset=True), engine.efforts, engine.context * 7 // 10)
+            if count:
+                async with engine.request(request, "/v1/messages/count_tokens") as response:
+                    if response.status_code != 200:
+                        raise claude_api.llama_error(await response.aread(), response.status_code)
+                    yield json.loads(await response.aread())
+                return
+            request["stream"] = True
+            answer = claude_api.Answer()
+            async with aclosing(claude_api.with_searches(request, send, search_tool, on_web) if search_tool else send(request)) as events:
+                async for event in events:
+                    if stream:
+                        yield event
+                    else:
+                        answer.take(event)
+            if not stream:
+                yield answer.message
+
+        release, pieces = engine.hold(), run()
+        first = asyncio.ensure_future(pieces.__anext__())
+
+        async def cleanup() -> None:
+            try:
+                first.cancel()
+                await asyncio.wait({first})
+                if not first.cancelled():
+                    first.exception()  # seen, or asyncio complains
+                await pieces.aclose()
+            finally:
+                release()
+
+        async def lines() -> AsyncIterator[str]:
+            try:
+                while not first.done():  # loading the model, or waiting for another reply
+                    yield claude_api.sse(claude_api.PING)
+                    await asyncio.wait({first}, timeout=PING)
+                yield claude_api.sse(first.result())
+                async for event in pieces:
+                    yield claude_api.sse(event)
+            except (EngineError, claude_api.RequestError) as e:
+                yield claude_api.sse(claude_api.error(str(e), e.status))
+
+        try:
+            # An error in the first seconds still gets its own status code.
+            await asyncio.wait({first}, timeout=FIRST_PING if stream else None)
+            whole = first.result() if first.done() else None
+        except (EngineError, claude_api.RequestError) as e:
+            await cleanup()
+            # Trying again doesn't help if the model can't be loaded.
+            headers = {"x-should-retry": "false"} if e.status == 503 else None
+            return JSONResponse(claude_api.error(str(e), e.status), e.status, headers)
+        except BaseException:
+            await cleanup()
+            raise
+        if not stream:
+            await cleanup()
+            return JSONResponse(whole)
+        return Held(lines(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}, cleanup=cleanup)
+
+    @app.post("/v1/messages", tags=["anthropic"], summary="Anthropic-compatible messages",
+              description="For Claude Code and other programs made for Claude. Loads the model if needed. Tools are run by the caller, as with "
+                          "Anthropic's API. Of those that Anthropic's servers run, `web_search` works, through SearXNG. Not saved as a chat.")
+    async def messages(body: NewClaudeMessage):
+        return await ask(body)
+
+    @app.post("/v1/messages/count_tokens", tags=["anthropic"], summary="How many tokens a message request has",
+              description="Loads the model if needed, because only the model can tell.")
+    async def count_tokens(body: Message):
+        return await ask(body, count=True)
 
     # ------------------------------------------------------------------ web UI
 

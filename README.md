@@ -12,7 +12,7 @@ A chat **web UI** and **API** for [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qw
 - Adjustable thinking (off, low, high, extra high), with the model's thoughts shown on request.
 - Any GGUF or safetensors model that llama.cpp supports, from Hugging Face or from your own disk, set in one line.
 - Loads the model with the first message. A button and an API call unload it, so other apps can use the GPU.
-- An OpenAI-compatible API for other programs.
+- APIs for other programs: OpenAI-compatible, and Anthropic-compatible for Claude Code.
 
 The model runs in [llama.cpp](https://github.com/ggml-org/llama.cpp)'s `llama-server`, which the app starts and stops by itself.
 
@@ -98,6 +98,36 @@ docker run -d --name searxng --restart unless-stopped -p 8080:8080 -v ./searxng:
 
 The app only reads public web pages, never addresses on your own network. Still, a web page can contain text that tries to steer the model, so check what it says about pages you don't trust.
 
+## Claude Code
+
+[Claude Code](https://code.claude.com/docs) can work with this model instead of Claude. Save this as `qwen.json`, with the address of this app:
+
+```json
+{
+  "env": {
+    "ANTHROPIC_BASE_URL": "http://<host>:8000",
+    "ANTHROPIC_AUTH_TOKEN": "local",
+    "ANTHROPIC_MODEL": "qwen",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "qwen",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "qwen",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "qwen",
+    "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "131072",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"
+  }
+}
+```
+
+Then start it with `claude --settings qwen.json`. Without that option, Claude Code uses Claude as before.
+
+- **Context:** set `POLY_CHAT_CONTEXT=131072` in `.env`, because Claude Code's instructions and the files it reads soon fill the default of 65536. `CLAUDE_CODE_MAX_CONTEXT_TOKENS` must be the same number: it tells Claude Code when to shorten the conversation. If the model gets too slow, lower both.
+- **Names and token:** the app accepts any model name and any token. The loaded model always answers.
+- **Thinking** follows `/effort`. Medium counts as high and max as extra high, because Qwen4 doesn't have those levels.
+- **Web search:** Claude Code's WebSearch tool searches through your SearXNG, once that is set up as described [above](#web-search). It finds pages; to read one, Claude Code uses its own WebFetch, from the computer it runs on.
+- **One at a time:** requests wait for each other, so subagents don't make it faster.
+- **Network:** Claude Code's WebFetch tool still asks `api.anthropic.com` whether a site is safe. Add `"skipWebFetchPreflight": true` next to `"env"` to stop that.
+
+Anthropic doesn't support using Claude Code with other models, so an update of it can break something. Other programs made for Anthropic's API work too, with `http://<host>:8000` as the base URL. Of the tools that Anthropic's servers run, only `web_search` works.
+
 ## Documents and long chats
 
 PDFs and text files are turned into text when you upload them, and the whole text goes to the model. A document that takes more than 70% of the context is refused. Scanned pages go to the model as pictures, which needs the model's vision part.
@@ -140,6 +170,8 @@ Interactive documentation is at `/docs`.
 | | |
 |---|---|
 | `POST /v1/chat/completions` | OpenAI-compatible, for other programs. Nothing is saved |
+| `POST /v1/messages`, `/v1/messages/count_tokens` | Anthropic-compatible, for [Claude Code](#claude-code) and others. Nothing is saved |
+| `GET /v1/models` | The configured model, for both |
 | `GET /api/chats`, `POST /api/chats` | List the chats or search them (`?q=`), start one |
 | `GET`, `PATCH`, `DELETE /api/chats/{id}` | Read a chat, rename it or change its instructions, delete it |
 | `POST /api/chats/{id}/messages` | Send a message and get the reply, streamed or (`"stream": false`) in one piece. `edit_of` replaces an earlier message |

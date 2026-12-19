@@ -111,6 +111,11 @@ class Engine:
         return self.files.name if self.running and self.files else None
 
     @property
+    def efforts(self) -> Optional[list[str]]:
+        """The levels of thinking that the model's template knows, if it says."""
+        return (self.props.get("chat_template_caps") or {}).get("reasoning_effort_levels")
+
+    @property
     def context(self) -> int:
         """How many tokens a chat can hold."""
         return (self.props.get("default_generation_settings") or {}).get("n_ctx") or self.settings.context
@@ -280,13 +285,13 @@ class Engine:
     # ------------------------------------------------------------------ requests
 
     @asynccontextmanager
-    async def request(self, body: dict[str, Any]) -> AsyncIterator[httpx.Response]:
-        """Sends a chat completions request to the running server. The response's body is still to be read."""
+    async def request(self, body: dict[str, Any], path: str = "/v1/chat/completions") -> AsyncIterator[httpx.Response]:
+        """Sends a request to the running server. The response's body is still to be read."""
         if self._client is None:
             raise EngineError(self.error or "The model is not loaded", 503)
         reader = self._reader
         try:
-            async with self._client.stream("POST", "/v1/chat/completions", json=body) as response:
+            async with self._client.stream("POST", path, json=body) as response:
                 yield response
         except httpx.HTTPError as e:
             if reader:  # if the server died, its log says why
@@ -298,7 +303,7 @@ class Engine:
         async with self.request(body | {"stream": True}) as response:
             if response.status_code != 200:
                 raise EngineError(error_message(await response.aread()), response.status_code)
-            async for line in response.aiter_lines():
+            async for line in sse_lines(response):
                 if not line.startswith("data:"):
                     continue
                 data = line[5:].strip()
@@ -319,6 +324,15 @@ class Engine:
             return int(response.json()["input_tokens"])
         except (httpx.HTTPError, ValueError, KeyError, TypeError):
             return None
+
+
+async def sse_lines(response: httpx.Response) -> AsyncIterator[str]:
+    """Like aiter_lines(), which also splits at characters that can be in the text, such as U+2028."""
+    rest = b""
+    async for chunk in response.aiter_bytes():
+        *lines, rest = (rest + chunk).split(b"\n")
+        for line in lines:
+            yield line.decode("utf-8", "replace").rstrip("\r")
 
 
 def error_message(body: bytes) -> str:

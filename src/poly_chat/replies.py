@@ -196,8 +196,7 @@ class Reply:
 
     def _request(self, messages: list[dict[str, Any]], effort: str) -> dict[str, Any]:
         props = self.engine.props
-        levels = (props.get("chat_template_caps") or {}).get("reasoning_effort_levels")
-        body = build_request(messages, effort, levels, self._system(), self.store.document, bool((props.get("modalities") or {}).get("vision")))
+        body = build_request(messages, effort, self.engine.efforts, self._system(), self.store.document, bool((props.get("modalities") or {}).get("vision")))
         return body | ({"tools": self.tools.definitions()} if self._offers_tools() else {})
 
     async def _fitting_request(self) -> dict[str, Any]:

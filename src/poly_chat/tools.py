@@ -7,7 +7,7 @@ import json
 import math
 import operator
 import re
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterable, NamedTuple, Optional
 
 import httpx
 
@@ -18,6 +18,10 @@ RESULTS = 8  # per search
 
 class ToolError(Exception):
     """The tool didn't work; the message is for the model and the user."""
+
+
+class TooManySearches(ToolError):
+    """SearXNG wants fewer of them."""
 
 
 def _tool(name: str, description: str, required: list[str], **properties: dict[str, Any]) -> dict[str, Any]:
@@ -104,7 +108,31 @@ def clean_search_url(url: str) -> str:
     return str(parsed.copy_with(path=path or "/", query=None, fragment=None)).rstrip("/")
 
 
+class Found(NamedTuple):
+    notes: list[str]               # answers that SearXNG gives itself
+    results: list[dict[str, str]]  # title, url, date and extract
+    silent: str                    # search engines that didn't answer
+
+    def lines(self) -> list[str]:
+        """Each result as text."""
+        return [f"{number}. {r['title']}{f' ({date})' if (date := r['date']) else ''}\n{r['url']}\n{r['extract']}".rstrip()
+                for number, r in enumerate(self.results, 1)]
+
+    def text(self) -> str:
+        return "\n\n".join([*self.notes, *self.lines()]) or "Nothing was found." + (
+            f" These search engines didn't answer: {self.silent}." if self.silent else "")
+
+
 async def search(base: str, query: str, time_range: Any = None, transport: Optional[httpx.AsyncBaseTransport] = None) -> str:
+    return (await find(base, query, time_range, transport)).text()
+
+
+async def find(base: str, query: str, time_range: Any = None, transport: Optional[httpx.AsyncBaseTransport] = None,
+               allowed: Iterable[str] = (), blocked: Iterable[str] = ()) -> Found:
+    """``allowed``, ``blocked``: only, or no, results from these sites, such as example.com or example.com/blog."""
+    allowed, blocked = list(allowed), list(blocked)
+    # Most search engines know "site:". Those that don't are why the results are checked too.
+    query = " ".join(filter(None, [query, " OR ".join(f"site:{site}" for site in allowed), *(f"-site:{site}" for site in blocked)]))
     params = {"q": query, "format": "json"} | ({"time_range": time_range} if time_range in ("day", "month", "year") else {})
     try:
         async with httpx.AsyncClient(transport=transport, timeout=20, follow_redirects=True, trust_env=False) as client:
@@ -116,7 +144,7 @@ async def search(base: str, query: str, time_range: Any = None, transport: Optio
     if response.status_code == 403:
         raise ToolError("SearXNG refused the request. Its settings.yml must list json under search: formats:")
     if response.status_code == 429:
-        raise ToolError("SearXNG is limiting requests. Turn its limiter off, or let this machine through")
+        raise TooManySearches("SearXNG is limiting requests. Turn its limiter off, or let this machine through")
     if response.status_code != 200:
         raise ToolError(f"SearXNG answered with an error: {response.status_code} {response.reason_phrase}")
     try:
@@ -124,16 +152,22 @@ async def search(base: str, query: str, time_range: Any = None, transport: Optio
         results = found["results"]
     except (ValueError, KeyError, TypeError):
         raise ToolError("That address doesn't answer like a SearXNG instance") from None
-    out = [str(a.get("answer") if isinstance(a, dict) else a) for a in (found.get("answers") or [])[:2]]
-    for box in (found.get("infoboxes") or [])[:1]:
-        out.append(f"{box.get('infobox', '')}: {_one_line(box.get('content'), 600)}")
-    for number, r in enumerate(results[:RESULTS], 1):
-        date = f" ({str(r['publishedDate'])[:10]})" if r.get("publishedDate") else ""
-        out.append(f"{number}. {_one_line(r.get('title'), 200)}{date}\n{r.get('url')}\n{_one_line(r.get('content'), 400)}".rstrip())
-    if out:
-        return "\n\n".join(out)
-    silent = ", ".join(str(e[0]) for e in found.get("unresponsive_engines") or [] if e)
-    return "Nothing was found." + (f" These search engines didn't answer: {silent}." if silent else "")
+    notes = [str(a.get("answer") if isinstance(a, dict) else a) for a in (found.get("answers") or [])[:2]]
+    notes += [f"{box.get('infobox', '')}: {_one_line(box.get('content'), 600)}" for box in (found.get("infoboxes") or [])[:1]]
+    results = [r for r in results if (not allowed or _is_from(r.get("url"), allowed)) and not _is_from(r.get("url"), blocked)]
+    return Found([] if allowed else notes,
+                 [{"title": _one_line(r.get("title"), 200), "url": str(r.get("url")), "date": str(r.get("publishedDate") or "")[:10],
+                   "extract": _one_line(r.get("content"), 400)} for r in results[:RESULTS]],
+                 ", ".join(str(e[0]) for e in found.get("unresponsive_engines") or [] if e))
+
+
+def _is_from(url: Any, sites: list[str]) -> bool:
+    host, _, path = re.sub(r"^\w+://", "", str(url)).lower().partition("/")
+    for site in sites:
+        name, _, folder = re.sub(r"^\w+://", "", site).lower().strip("/").partition("/")
+        if (host == name or host.endswith(f".{name}")) and (not folder or re.match(rf"{re.escape(folder)}([/?#]|$)", path)):
+            return True
+    return False
 
 
 def _one_line(text: Any, limit: int) -> str:
