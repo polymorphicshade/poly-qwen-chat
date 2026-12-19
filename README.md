@@ -128,6 +128,31 @@ Then start it with `claude --settings qwen.json`. Without that option, Claude Co
 
 Anthropic doesn't support using Claude Code with other models, so an update of it can break something. Other programs made for Anthropic's API work too, with `http://<host>:8000` as the base URL. Of the tools that Anthropic's servers run, only `web_search` works.
 
+### Running commands without approval
+
+Claude Code asks before it runs most commands. Its auto mode doesn't help here, because the safety check behind it isn't available with a local model. To turn approvals off, add this next to `"env"` in `qwen.json`:
+
+```json
+"permissions": {
+  "defaultMode": "bypassPermissions",
+  "deny": ["Bash(git push *)"]
+}
+```
+
+This affects only sessions started with `qwen.json`. Claude Code shows a warning to accept the first time. `deny` rules still apply, and a few dangerous commands, such as `rm` on critical paths, still ask. For a single session, use `claude --settings qwen.json --dangerously-skip-permissions` instead.
+
+**Use this in a container or VM.** The model can run any command as your user, and a mistake or a malicious web page can make it run a harmful one. `deny` rules match the text of a command, so they don't catch everything. Outside a container, commit your work first. That protects the project, but not your other files.
+
+A safer choice is to approve only the tools and commands you use often. Everything else still asks:
+
+```json
+"permissions": {
+  "allow": ["Edit", "Write", "WebSearch", "Bash(git status *)", "Bash(git diff *)", "Bash(npm test *)"]
+}
+```
+
+A plain `"Bash"` in that list allows every command.
+
 ## Documents and long chats
 
 PDFs and text files are turned into text when you upload them, and the whole text goes to the model. A document that takes more than 70% of the context is refused. Scanned pages go to the model as pictures, which needs the model's vision part.
